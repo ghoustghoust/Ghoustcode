@@ -1,0 +1,36 @@
+# ghoustCode providers 配置示例
+# 复制为 config.yaml 后填写；或放用户级 ~/.ghoustcode/config.yaml
+# 字段说明：
+#   name      供应商标识名（列表内唯一）
+#   protocol  协议类型：anthropic / openai
+#   model     模型名
+#   base_url  可选，自定义端点（缺省用协议默认端点，可接入兼容服务）
+#   api_key   密钥（必填，推荐用 ${ENV_VAR} 引用环境变量，勿把真实密钥提交到仓库）
+#   thinking  是否启用扩展思考（仅 anthropic 协议生效，注入工具时自动降级关闭）
+# allowed_dirs 可选，除工作目录外允许文件类工具访问的目录列表
+
+default: deepseek
+
+providers:
+  - name: claude
+    protocol: anthropic
+    model: claude-sonnet-4-5-20250929
+    api_key: ${ANTHROPIC_API_KEY}
+    thinking: true
+
+  - name: gpt
+    protocol: openai
+    model: gpt-4o
+    base_url: https://api.openai.com/v1
+    api_key: ${OPENAI_API_KEY}
+    thinking: false
+
+  - name: deepseek
+    protocol: anthropic
+    model: deepseek-v4-flash
+    base_url: https://api.deepseek.com/anthropic
+    api_key: ${DEEPSEEK_API_KEY}
+    thinking: false
+
+# allowed_dirs:
+#   - ~/documents
