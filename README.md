@@ -4,6 +4,8 @@
 
 ## 功能
 
+- **工具系统（Spec2）**：模型可调用六个核心工具——读文件、写文件、改文件（唯一匹配替换）、执行命令、按模式找文件、搜代码内容；工具行 `● Read(path)` + `⎿ 结果摘要` 实时展示；单轮闭环（一轮工具执行后模型给出最终答复）
+- **可访问路径约束**：文件类工具默认仅可访问工作目录，`/allow <path>` 或 `config.yaml` 的 `allowed_dirs` 可追加授权
 - **全屏 TUI**：像素猫启动横幅 + 状态栏 + 对话区 + 输入框，启动即进入沉浸式终端界面
 - **双协议支持**：Anthropic（Messages API，含 extended thinking）与 OpenAI Chat Completions，通过 YAML 配置切换
 - **统一 Provider 抽象**：新增兼容服务只需加一份配置，不改上层代码
@@ -98,16 +100,15 @@ Done in 4s
 | `/help` | 显示命令帮助 |
 | `/clear` | 结束当前会话，开启新会话 |
 | `/sessions` | 浏览并恢复历史会话 |
+| `/allow <path>` | 把额外目录加入本次会话的可访问范围 |
 | `/exit` | 退出 ghoustCode |
 
 ## 开发
 
 项目使用 Spec 驱动开发流程，四份递进文档均在项目根目录：
 
-- [spec.md](spec.md) — 做什么
-- [plan.md](plan.md) — 怎么做
-- [task.md](task.md) — 按什么顺序做
-- [checklist.md](checklist.md) — 做对了没
+- Spec1（最小对话闭环）：[spec.md](spec.md) / [plan.md](plan.md) / [task.md](task.md) / [checklist.md](checklist.md)
+- Spec2（工具系统）：[spec2.md](spec2.md) / [plan2.md](plan2.md) / [task2.md](task2.md) / [checklist2.md](checklist2.md)
 
 ### 运行测试
 
@@ -115,25 +116,44 @@ Done in 4s
 .venv\Scripts\pytest
 ```
 
-当前测试覆盖配置校验、LLM 适配器事件/异常映射、会话编排与持久化。
+测试覆盖配置校验、LLM 适配器事件/异常/工具流解析、六个工具、Agent 编排、会话编排与持久化。
 
 ## 架构
 
 ```
 ghoustcode/
-├── cli.py            # 入口：argparse → 配置 → 启动 TUI
-├── config.py         # YAML 配置加载与校验
-├── prompt.py         # 系统提示词、启动横幅
-├── llm/              # Provider 层：统一接口 + Anthropic/OpenAI 适配器
-├── conversation/     # 会话层：历史维护、持久化、ChatService 编排
+├── cli.py            # 入口：argparse → 配置 → 装配 → 启动 TUI
+├── config.py         # YAML 配置加载与校验（providers + allowed_dirs）
+├── prompt.py         # Agent 系统提示词、启动横幅
+├── llm/              # Provider 层：统一接口 + Anthropic/OpenAI 适配器（含工具流解析）
+├── tool/             # 工具层：Tool 抽象、Registry、6 个核心工具、AllowedPaths
+├── agent/            # 编排层：Agent 单轮工具闭环 + Event 类型
+├── conversation/     # 会话层：历史维护、持久化、ChatService（持有 Agent）
 └── tui/              # 终端层：Textual App、组件、命令、计时器
 ```
 
-层间单向依赖：界面层 → 会话层 → Provider 层；配置层独立校验。
+依赖方向（无环）：`tool → llm`；`conversation → llm`；`agent → {llm, tool, conversation}`；`tui → {agent, conversation, llm, prompt}`。
 
 ## 安全提示
 
-`config.yaml` 包含真实 API 密钥，**请勿提交到 Git 或分享给他人**。项目默认 `.gitignore` 应包含：
+`config.yaml` 包含真实 API 密钥，而 ghoustCode 的文件工具默认可以读取项目目录内容——**把密钥明文放在项目目录里有被工具读到并带入上下文的风险**。推荐两种更安全的做法（可组合）：
+
+1. **用 `${VAR}` 引用环境变量**，配置里只写变量名：
+
+   ```yaml
+   providers:
+     - name: deepseek
+       protocol: anthropic
+       model: deepseek-v4-flash
+       base_url: https://api.deepseek.com/anthropic
+       api_key: ${DEEPSEEK_API_KEY}
+   ```
+
+   引用的环境变量未设置时，启动会报出明确的配置错误（指明哪个 provider、哪个变量）。
+
+2. **把配置放到用户级目录** `~/.ghoustcode/config.yaml`：项目内 `config.yaml` 不存在时会自动回退读取它，密钥随之外移到工作区之外。
+
+如果仍选择在项目目录放 `config.yaml`，**请勿提交到 Git 或分享给他人**。项目默认 `.gitignore` 应包含：
 
 ```gitignore
 config.yaml

@@ -1,8 +1,15 @@
-"""配置层：读取并校验项目内 config.yaml，解析活动 Provider。"""
+"""配置层：读取并校验项目内 config.yaml，解析活动 Provider。
+
+api_key 支持 ``${VAR}`` 引用环境变量，避免把真实密钥写进项目目录
+（项目目录内容可被工具读到）。项目配置缺失时回退用户级配置
+（见 USER_CONFIG_PATH，由 cli 决定查找顺序）。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -10,6 +17,10 @@ import yaml
 
 Protocol_ = Literal["anthropic", "openai"]
 VALID_PROTOCOLS = ("anthropic", "openai")
+
+USER_CONFIG_PATH = Path.home() / ".ghoustcode" / "config.yaml"
+
+_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class ConfigError(Exception):
@@ -30,6 +41,30 @@ class ProviderConfig:
 class AppConfig:
     providers: list[ProviderConfig]
     default: str
+    allowed_dirs: list[str] = field(default_factory=list)
+
+
+def _expand_api_key(raw: str, label: str) -> str:
+    """展开 api_key 中的 ${VAR} 环境变量引用；引用了未设置变量或展开后为空 → ConfigError。"""
+    missing: list[str] = []
+
+    def _replace(match: re.Match) -> str:
+        var = match.group(1)
+        value = os.environ.get(var)
+        if value is None:
+            missing.append(var)
+            return ""
+        return value
+
+    expanded = _ENV_VAR_PATTERN.sub(_replace, raw)
+    if missing:
+        raise ConfigError(
+            f"provider「{label}」的 api_key 引用了未设置的环境变量："
+            f"{', '.join(missing)}（请先设置该环境变量，或直接填写密钥）"
+        )
+    if not expanded.strip():
+        raise ConfigError(f"provider「{label}」的 api_key 展开后为空")
+    return expanded
 
 
 def _parse_provider(item: object, index: int) -> ProviderConfig:
@@ -51,11 +86,12 @@ def _parse_provider(item: object, index: int) -> ProviderConfig:
             f"仅支持 {' / '.join(VALID_PROTOCOLS)}"
         )
     base_url = item.get("base_url")
+    label_name = _required("name")
     return ProviderConfig(
-        name=_required("name"),
+        name=label_name,
         protocol=protocol,  # type: ignore[arg-type]
         model=_required("model"),
-        api_key=_required("api_key"),
+        api_key=_expand_api_key(_required("api_key"), label_name),
         base_url=str(base_url).strip() if base_url else None,
         thinking=bool(item.get("thinking", False)),
     )
@@ -87,7 +123,15 @@ def load_config(path: Path) -> AppConfig:
     if str(default) not in names:
         raise ConfigError(f"default 指定的 provider「{default}」不在 providers 列表中")
 
-    return AppConfig(providers=providers, default=str(default))
+    allowed_dirs = data.get("allowed_dirs", [])
+    if not isinstance(allowed_dirs, list) or not all(
+        isinstance(d, str) for d in allowed_dirs
+    ):
+        raise ConfigError("allowed_dirs 必须是字符串列表（可访问的额外目录）")
+
+    return AppConfig(
+        providers=providers, default=str(default), allowed_dirs=list(allowed_dirs)
+    )
 
 
 def resolve_provider(cfg: AppConfig, override: str | None) -> ProviderConfig:

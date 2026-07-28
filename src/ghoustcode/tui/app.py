@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -11,11 +12,13 @@ from textual.screen import Screen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
+from ghoustcode.agent.events import ToolExecEnd, ToolExecStart, ToolSkipped
 from ghoustcode.config import ProviderConfig
 from ghoustcode.conversation import ChatService
 from ghoustcode.conversation.storage import SessionMeta
 from ghoustcode.llm.base import StreamDone, StreamError, TextDelta, ThinkingDelta
 from ghoustcode.prompt import READY_LINE
+from ghoustcode.tool import AllowedPaths, Registry
 from ghoustcode.tui import commands
 from ghoustcode.tui.timer import ElapsedTimer
 from ghoustcode.tui.widgets import Banner, ChatInput, ChatView, StatusBar
@@ -56,6 +59,9 @@ class GhoustApp(App):
     .thinking-msg { color: $text-muted; text-style: italic; }
     .error-msg { color: $error; border: round $error; padding: 0 1; }
     .info-msg { color: $text-muted; }
+    .tool-line { margin-top: 1; }
+    .tool-result { color: $text-muted; }
+    .tool-error { color: $error; }
     ElapsedTimer { height: 1; color: $text-muted; padding: 0 2; }
     ChatInput { height: 5; border: round $primary; }
     StatusBar { height: 1; background: $surface; color: $text-muted; }
@@ -67,10 +73,18 @@ class GhoustApp(App):
         Binding("ctrl+c", "quit_app", "退出", show=False, priority=True),
     ]
 
-    def __init__(self, chat_service: ChatService, provider_cfg: ProviderConfig) -> None:
+    def __init__(
+        self,
+        chat_service: ChatService,
+        provider_cfg: ProviderConfig,
+        allowed: AllowedPaths,
+        registry: Registry,
+    ) -> None:
         super().__init__()
         self._service = chat_service
         self._provider_cfg = provider_cfg
+        self._allowed = allowed
+        self._tool_registry = registry  # 避免与 textual App 内部 _registry 冲突
         self._streaming = False
 
     def compose(self) -> ComposeResult:
@@ -121,11 +135,28 @@ class GhoustApp(App):
             async for event in self._service.send(text):
                 if isinstance(event, TextDelta):
                     parts.append(event.text)
+                    await chat_view.ensure_stream_block()
                     chat_view.append_stream_text(event.text)
                 elif isinstance(event, ThinkingDelta):
                     chat_view.append_thinking(event.text)
+                elif isinstance(event, ToolExecStart):
+                    # 定型当前流式块（若有正文），再挂工具行
+                    if parts:
+                        chat_view.finalize_markdown("".join(parts))
+                        parts = []
+                    else:
+                        await chat_view.drop_empty_stream()
+                    display, key_arg = self._tool_display(event.call)
+                    await chat_view.add_tool_line(display, key_arg)
+                elif isinstance(event, ToolExecEnd):
+                    await chat_view.add_tool_result_line(
+                        event.result.content, event.result.is_error
+                    )
+                elif isinstance(event, ToolSkipped):
+                    chat_view.add_info(f"已跳过工具调用 {event.name}（单轮上限）")
                 elif isinstance(event, StreamDone):
                     timer.stop(finalize=True)
+                    await chat_view.ensure_stream_block()
                     chat_view.finalize_markdown("".join(parts))
                 elif isinstance(event, StreamError):
                     timer.reset()
@@ -140,26 +171,52 @@ class GhoustApp(App):
             chat_input.disabled = False
             chat_input.focus()
 
+    def _tool_display(self, call) -> tuple[str, str]:
+        """工具行的展示名与关键参数摘要；任何异常都回退为调用名。"""
+        try:
+            tool = self._tool_registry.get(call.name)
+            return tool.display, tool.key_arg(call.arguments)
+        except Exception:
+            return call.name, ""
+
     # ---------- 斜杠命令 ----------
 
-    async def _handle_command(self, command: str) -> None:
+    async def _handle_command(self, command: tuple[str, str | None]) -> None:
         chat_view = self.query_one(ChatView)
-        if command == "help":
+        name, arg = command
+        if name == "help":
             chat_view.add_info(commands.HELP_TEXT)
-        elif command == "clear":
+        elif name == "clear":
             self._service.new_session()
             await chat_view.clear_all()
             chat_view.add_info("已开启新会话")
-        elif command == "sessions":
+        elif name == "sessions":
             metas = self._service.list_sessions()
             if not metas:
                 chat_view.add_info("暂无历史会话")
             else:
                 self.push_screen(SessionsScreen(metas), self._on_session_picked)
-        elif command == "exit":
+        elif name == "allow":
+            await self._handle_allow(arg)
+        elif name == "exit":
             self.exit()
         else:
             chat_view.add_info(commands.UNKNOWN_COMMAND_HINT)
+
+    async def _handle_allow(self, arg: str | None) -> None:
+        """/allow <路径>：将已存在的目录加入本会话可访问范围。"""
+        chat_view = self.query_one(ChatView)
+        if not arg:
+            chat_view.add_info("用法：/allow <路径>（仅当次会话有效）")
+            return
+        path = Path(arg).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if not path.exists():
+            chat_view.add_info(f"路径不存在：{arg}")
+            return
+        self._allowed.add(path)
+        chat_view.add_info(f"已允许访问：{path.resolve()}（本会话有效）")
 
     def _on_session_picked(self, session_id: str | None) -> None:
         if session_id:
@@ -167,12 +224,24 @@ class GhoustApp(App):
 
     @work(exclusive=True)
     async def _replay_session(self, session_id: str) -> None:
-        session = self._service.resume(session_id)
         chat_view = self.query_one(ChatView)
+        try:
+            session = self._service.resume(session_id)
+        except Exception as exc:  # 会话文件损坏/不可读：提示而不崩溃
+            chat_view.add_error("session", f"会话文件损坏或不可读：{exc}")
+            return
         await chat_view.clear_all()
         for message in session.messages:
             if message.role == "user":
                 await chat_view.add_user(message.content)
-            else:
-                await chat_view.add_assistant_final(message.content)
+            elif message.role == "assistant":
+                if message.content:
+                    await chat_view.add_assistant_final(message.content)
+                for call in message.tool_calls or []:
+                    display, key_arg = self._tool_display(call)
+                    await chat_view.add_tool_line(display, key_arg)
+            elif message.role == "tool":
+                await chat_view.add_tool_result_line(
+                    message.content, bool(message.is_error)
+                )
         chat_view.add_info(f"已恢复会话：{session.meta.title}")

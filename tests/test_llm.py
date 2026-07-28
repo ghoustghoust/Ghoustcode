@@ -56,7 +56,7 @@ def _thinking_delta(text: str):
 
 
 def _chunk(content: str | None):
-    delta = SimpleNamespace(content=content)
+    delta = SimpleNamespace(content=content, tool_calls=None)
     if content is None:
         return SimpleNamespace(choices=[])
     return SimpleNamespace(choices=[SimpleNamespace(delta=delta)])

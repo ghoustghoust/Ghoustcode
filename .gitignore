@@ -30,7 +30,3 @@ build/
 # OS
 .DS_Store
 Thumbs.db
-
-# Secrets & local
-config.yaml
-ghoustcode.bat

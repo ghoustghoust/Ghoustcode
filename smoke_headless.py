@@ -1,4 +1,4 @@
-"""T18 联调冒烟：无头模式端到端验证全部关键行为链。"""
+"""T18/T23 联调冒烟：无头模式端到端验证全部关键行为链（含工具闭环）。"""
 
 import asyncio
 import sys
@@ -9,6 +9,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 from textual.widgets import OptionList
 
+from ghoustcode.agent import Agent
 from ghoustcode.config import ProviderConfig
 from ghoustcode.conversation import ChatService, SessionStore
 from ghoustcode.llm.base import (
@@ -18,7 +19,10 @@ from ghoustcode.llm.base import (
     StreamError,
     TextDelta,
     ThinkingDelta,
+    ToolCall,
+    ToolCallEvent,
 )
+from ghoustcode.tool import AllowedPaths, ToolContext, new_default_registry
 from ghoustcode.tui.app import GhoustApp, SessionsScreen
 from ghoustcode.tui.timer import ElapsedTimer
 from ghoustcode.tui.widgets import ChatInput, ChatView
@@ -37,7 +41,7 @@ class ScriptedProvider:
     def __init__(self, rounds: list[list]):
         self._rounds = list(rounds)
 
-    def stream(self, messages, *, system):
+    def stream(self, messages, *, system, tools=None):
         events = self._rounds.pop(0)
 
         async def gen():
@@ -50,7 +54,7 @@ class ScriptedProvider:
 class SlowProvider:
     """慢速流式（验证 streaming 状态与计时）。"""
 
-    def stream(self, messages, *, system):
+    def stream(self, messages, *, system, tools=None):
         async def gen():
             yield TextDelta("慢")
             await asyncio.sleep(1.2)
@@ -60,16 +64,22 @@ class SlowProvider:
         return gen()
 
 
-def make_app(provider, tmp: str) -> GhoustApp:
+def make_app(provider, tmp: str, workspace: Path | None = None) -> GhoustApp:
+    workspace = workspace or Path(tmp)
+    allowed = AllowedPaths([workspace])
+    ctx = ToolContext(workspace=workspace, allowed=allowed)
+    registry = new_default_registry()
+    agent = Agent(provider, registry, "SYS", ctx)
     service = ChatService(
         provider=provider,
         store=SessionStore(Path(tmp) / "sessions"),
+        agent=agent,
         system="SYS",
         provider_name="fake",
         model="fake-model",
     )
     cfg = ProviderConfig(name="fake", protocol="anthropic", model="fake-model", api_key="sk-secret-xyz")
-    app = GhoustApp(service, cfg)
+    app = GhoustApp(service, cfg, allowed, registry)
     app._test_service = service  # 便于断言
     return app
 
@@ -227,12 +237,116 @@ async def scenario_streaming_state():
         ok("本轮结束后输入框恢复")
 
 
+# ---------- 6. 工具闭环：read_file → 回灌 → 最终答复（走通 ChatService 链路） ----------
+
+async def scenario_tool_round():
+    print("[6] 工具闭环（read_file → 回灌 → 最终答复）")
+    tmp = tempfile.mkdtemp()
+    workspace = Path(tmp)
+    target = workspace / "notes.txt"
+    target.write_text("hello ghoust", encoding="utf-8")
+    call = ToolCall(id="c1", name="read_file", arguments={"path": str(target)})
+    provider = ScriptedProvider([
+        [TextDelta("先读文件"), ToolCallEvent(call), StreamDone()],
+        [TextDelta("文件内容是 hello ghoust"), StreamDone()],
+    ])
+    app = make_app(provider, tmp, workspace)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await submit(app, pilot, "读 notes.txt 并总结")
+        chat_view = app.query_one(ChatView)
+        classes = [child.classes for child in chat_view.children]
+        assert any("tool-line" in c for c in classes), f"缺工具行: {classes}"
+        assert any("tool-result" in c for c in classes), f"缺结果行: {classes}"
+        # 多块渲染：前置文本块 + 工具行 + 续答文本块
+        assert sum("assistant-msg" in c for c in classes) == 2, f"块数不对: {classes}"
+        ok("工具行 + ⎿结果行 + 双文本块渲染")
+        tool_text = "".join(
+            str(child.render()) for child in chat_view.children if "tool-line" in child.classes
+        )
+        assert "Read(" in tool_text and "notes.txt" in tool_text
+        ok("工具行展示 display 与 key_arg")
+        result_text = "".join(
+            str(child.render()) for child in chat_view.children if "tool-result" in child.classes
+        )
+        assert "hello ghoust" in result_text
+        ok("结果行含真实 read_file 内容")
+        history = app._test_service.conversation.snapshot()
+        assert [m.role for m in history] == ["user", "assistant", "tool", "assistant"]
+        assert history[1].tool_calls == [call]
+        assert history[2].tool_call_id == "c1" and "hello ghoust" in history[2].content
+        assert history[3].content == "文件内容是 hello ghoust"
+        ok("历史含工具回合，结果已回灌")
+        # 请求#2 携带工具结果（回灌进上下文）
+        all_text = "".join(str(child.render()) for child in chat_view.children)
+        assert "sk-secret-xyz" not in all_text
+        ok("工具链路渲染不含 api_key")
+
+
+# ---------- 7. /allow 命令 ----------
+
+async def scenario_allow():
+    print("[7] /allow 命令")
+    tmp = tempfile.mkdtemp()
+    extra = Path(tmp) / "extra"
+    extra.mkdir()
+    provider = ScriptedProvider([[TextDelta("hi"), StreamDone()]])
+    app = make_app(provider, tmp)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        chat_view = app.query_one(ChatView)
+        await submit(app, pilot, "/allow")
+        assert any("用法" in str(c.render()) for c in chat_view.children if "info-msg" in c.classes)
+        ok("/allow 无参数提示用法")
+        await submit(app, pilot, f"/allow {extra}")
+        assert any("已允许访问" in str(c.render()) for c in chat_view.children if "info-msg" in c.classes)
+        assert extra.resolve() in app._allowed.roots()
+        ok("/allow 已存在目录加入可访问范围")
+        await submit(app, pilot, "/allow /nonexistent-xyz-123")
+        assert any("路径不存在" in str(c.render()) for c in chat_view.children if "info-msg" in c.classes)
+        ok("/allow 不存在路径给出错误提示")
+        assert len(app._test_service.conversation) == 0
+        ok("/allow 不进入对话历史")
+
+
+# ---------- 8. markup 注入防护 ----------
+
+async def scenario_markup_injection():
+    print("[8] markup 注入防护（外部文本含 [/oops 不崩溃、原样显示）")
+    tmp = tempfile.mkdtemp()
+    workspace = Path(tmp)
+    target = workspace / "notes.txt"
+    target.write_text("hello [/oops not markup", encoding="utf-8")
+    call = ToolCall(id="c1", name="read_file", arguments={"path": str(target)})
+    provider = ScriptedProvider([
+        [ToolCallEvent(call), StreamDone()],
+        [TextDelta("读完 [/oops 结尾"), StreamDone()],
+    ])
+    app = make_app(provider, tmp, workspace)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await submit(app, pilot, "读取文件")
+        chat_view = app.query_one(ChatView)
+        result_text = "".join(
+            str(child.render()) for child in chat_view.children if "tool-result" in child.classes
+        )
+        assert "[/oops" in result_text, f"结果行丢了原文: {result_text!r}"
+        ok("工具结果含 markup 片段安全渲染")
+        chat_view.add_info("信息 [/oops 注入")
+        chat_view.add_error("test", "错误 [/oops 注入")
+        await pilot.pause(0.2)
+        ok("add_info/add_error 含 markup 片段不抛异常")
+
+
 async def main():
     await scenario_thinking()
     await scenario_error()
     await scenario_resume()
     await scenario_commands()
     await scenario_streaming_state()
+    await scenario_tool_round()
+    await scenario_allow()
+    await scenario_markup_injection()
     print(f"\nSMOKE PASS ({len(PASS)} 项)")
 
 

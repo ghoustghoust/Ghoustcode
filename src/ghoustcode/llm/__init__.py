@@ -2,6 +2,7 @@
 
 from ghoustcode.config import ProviderConfig
 from ghoustcode.llm.base import (
+    ROLE_TOOL,
     ErrorKind,
     Message,
     Provider,
@@ -11,9 +12,14 @@ from ghoustcode.llm.base import (
     StreamEvent,
     TextDelta,
     ThinkingDelta,
+    ToolCall,
+    ToolCallEvent,
+    ToolDefinition,
+    ToolResult,
 )
 
 __all__ = [
+    "ROLE_TOOL",
     "ErrorKind",
     "Message",
     "Provider",
@@ -23,6 +29,10 @@ __all__ = [
     "StreamEvent",
     "TextDelta",
     "ThinkingDelta",
+    "ToolCall",
+    "ToolCallEvent",
+    "ToolDefinition",
+    "ToolResult",
     "make_provider",
 ]
 
